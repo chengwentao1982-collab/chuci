@@ -1,210 +1,188 @@
-﻿import { gameApi } from './api';
-import { MOCK_GAME_SNAPSHOT } from '../mocks/game';
-import { QUEST_RULES, STORE_ITEMS } from '../constants/game';
-import type { GameSnapshot, MagicNote, Quest, QuestAction, QuestStatus, QuestTier, StoreItem, UserProfile } from '../types/game';
+﻿import type { CustomReward, FinanceEntry, FinanceType, GameSnapshot, MagicStatKey, Quest, QuestStatus, QuestTier, RawNote, WebhookPayload } from '../types/game';
+import { FINANCE_TAGS, HP_FULL, QUEST_RULES, STAT_META } from '../constants/game';
 
-const LOGIN_SNAPSHOT_KEY = 'magic-academy-last-login-snapshot-v1';
-const LOGIN_HP_KEY = 'magic-academy-last-login-hp-v1';
-const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-const todayKey = () => new Date().toISOString().slice(0, 10);
+export const makeId = (prefix: string) => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-const safeLocalStorage = {
-  get(key: string): string | null {
-    if (typeof window === 'undefined') return null;
-    try {
-      return window.localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  },
-  set(key: string, value: string) {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage.setItem(key, value);
-    } catch {
-      // noop
-    }
-  },
-};
-
-function isRecentLoginSnapshot(snapshot: GameSnapshot | null): snapshot is GameSnapshot {
-  return Boolean(snapshot && snapshot.profile && typeof snapshot.profile.hp === 'number');
+function localDateKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-function readLoginSnapshot(): GameSnapshot | null {
-  const raw = safeLocalStorage.get(LOGIN_SNAPSHOT_KEY);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as GameSnapshot;
-  } catch {
-    return null;
-  }
-}
-
-function rememberLoginSnapshot(snapshot: GameSnapshot) {
-  safeLocalStorage.set(LOGIN_SNAPSHOT_KEY, JSON.stringify(snapshot));
-  safeLocalStorage.set(LOGIN_HP_KEY, String(snapshot.profile.hp));
-}
-
-function hasActiveShield(profile: UserProfile) {
-  if (!profile.shieldUntil) return false;
-  const parsed = Date.parse(profile.shieldUntil);
-  return !Number.isNaN(parsed) && parsed > Date.now();
-}
-
-function normalizeShieldState(snapshot: GameSnapshot): GameSnapshot {
-  if (!snapshot.profile.shieldUntil || hasActiveShield(snapshot.profile)) return snapshot;
-  return { ...snapshot, profile: { ...snapshot.profile, shieldUntil: null } };
-}
-
-function resetDailyQuestsIfNeeded(snapshot: GameSnapshot): GameSnapshot {
-  const currentDay = todayKey();
-  if (snapshot.system.lastDailyResetAt === currentDay) return snapshot;
-  return {
-    ...snapshot,
-    system: { ...snapshot.system, lastDailyResetAt: currentDay },
-    quests: snapshot.quests.map((quest) => (quest.category === 'dailies' ? { ...quest, status: 'available' as QuestStatus } : quest)),
-  };
-}
-
-function parseDueDate(dueAt?: string): number | null {
-  if (!dueAt) return null;
-  const parsed = new Date(dueAt.replace(' ', 'T'));
-  const value = parsed.getTime();
-  return Number.isNaN(value) ? null : value;
-}
-
-function applyHpPenalty(snapshot: GameSnapshot, penalty: number) {
-  if (penalty <= 0 || snapshot.profile.hp <= 0) return snapshot;
-  const next = clone(snapshot);
-  const protectedByShield = hasActiveShield(next.profile);
-  next.profile.hp = protectedByShield ? Math.max(1, next.profile.hp - penalty) : Math.max(0, next.profile.hp - penalty);
-  return next;
-}
-
-function normalizeOverdueQuests(snapshot: GameSnapshot): GameSnapshot {
-  const now = Date.now();
-  let next = clone(snapshot);
-  let hpPenalty = 0;
-  next.quests = next.quests.map((quest) => {
-    if (quest.category !== 'bounties' || quest.status === 'completed' || quest.status === 'overdue') return quest;
-    const due = parseDueDate(quest.dueAt);
-    if (due === null || due > now) return quest;
-    hpPenalty += quest.reward.hpPenalty ?? QUEST_RULES[quest.tier].onOverdue.hpPenalty ?? 0;
-    return { ...quest, status: 'overdue' };
-  });
-  if (hpPenalty > 0) next = applyHpPenalty(next, hpPenalty);
-  return next;
-}
-
-function recalculateLevel(profileHp: number, profileExp: number) {
-  let level = MOCK_GAME_SNAPSHOT.profile.level;
-  let exp = profileExp;
-  const expToNextLevel = MOCK_GAME_SNAPSHOT.profile.expToNextLevel;
-  while (exp >= expToNextLevel) {
-    exp -= expToNextLevel;
+function levelProfile(profile: GameSnapshot['profile']) {
+  let exp = profile.exp;
+  let level = profile.level;
+  while (exp >= profile.expToNextLevel) {
+    exp -= profile.expToNextLevel;
     level += 1;
   }
-  return { level, exp, expToNextLevel, hp: profileHp };
+  return { ...profile, exp, level };
 }
 
-function applyRewardGate(snapshot: GameSnapshot, rewardExp: number, rewardGold: number) {
-  if (snapshot.profile.hp <= 0) return snapshot;
-  const next = clone(snapshot);
-  next.profile.gold += rewardGold;
-  next.profile.exp += rewardExp;
-  const levelled = recalculateLevel(next.profile.hp, next.profile.exp);
-  next.profile.level = levelled.level;
-  next.profile.exp = levelled.exp;
-  next.profile.expToNextLevel = levelled.expToNextLevel;
-  return next;
-}
+export function normalizeDailyReset(snapshot: GameSnapshot): GameSnapshot {
+  const today = localDateKey();
+  const last = localDateKey(new Date(snapshot.system.lastDailyResetAt));
+  if (today === last) return snapshot;
 
-function setQuestStatus(snapshot: GameSnapshot, questId: string, status: QuestStatus): GameSnapshot {
-  const next = clone(snapshot);
-  next.quests = next.quests.map((quest) => (quest.id === questId ? { ...quest, status } : quest));
-  return next;
-}
-
-function findStoreItem(itemId: StoreItem['id']) {
-  return STORE_ITEMS.find((item) => item.id === itemId) ?? null;
-}
-
-export async function bootGameSession(): Promise<{ snapshot: GameSnapshot; backlash: boolean; previousSnapshot: GameSnapshot | null }> {
-  const loaded = normalizeShieldState(normalizeOverdueQuests(resetDailyQuestsIfNeeded(await gameApi.getSnapshot())));
-  const previousSnapshot = readLoginSnapshot();
-  const previousHp = previousSnapshot?.profile.hp ?? null;
-  const backlash = previousHp !== null && loaded.profile.hp < previousHp;
-  rememberLoginSnapshot(loaded);
-  if (loaded !== MOCK_GAME_SNAPSHOT) await gameApi.saveSnapshot(loaded);
-  return { snapshot: loaded, backlash, previousSnapshot: isRecentLoginSnapshot(previousSnapshot) ? previousSnapshot : null };
-}
-
-export async function persistSnapshot(snapshot: GameSnapshot): Promise<GameSnapshot> {
-  return gameApi.saveSnapshot(snapshot);
-}
-
-export async function updateContractSettings(webhookUrl: string, token: string): Promise<GameSnapshot> {
-  return gameApi.updateContract(webhookUrl, token);
-}
-
-export function resolveQuestAction(snapshot: GameSnapshot, questId: string, action: QuestAction): GameSnapshot {
-  const quest = snapshot.quests.find((item) => item.id === questId);
-  if (!quest) return snapshot;
-  let next = clone(snapshot);
-  const activeQuest = next.quests.find((item) => item.id === questId);
-  if (!activeQuest) return next;
-
-  if (action === 'start' && activeQuest.status === 'available') return setQuestStatus(next, questId, 'in_progress');
-
-  if (action === 'complete' && (activeQuest.status === 'in_progress' || activeQuest.status === 'available')) {
-    next = setQuestStatus(next, questId, 'completed');
-    return applyRewardGate(next, activeQuest.reward.exp, activeQuest.reward.gold);
-  }
-
-  if (action === 'overdue' && activeQuest.category === 'bounties' && activeQuest.status !== 'completed') {
-    next = setQuestStatus(next, questId, 'overdue');
-    const penalty = activeQuest.reward.hpPenalty ?? QUEST_RULES[activeQuest.tier].onOverdue.hpPenalty ?? 0;
-    return applyHpPenalty(next, penalty);
-  }
-
-  return snapshot;
-}
-
-export function convertNoteToBounty(snapshot: GameSnapshot, note: MagicNote): GameSnapshot {
-  const tier: QuestTier = note.content.length + note.title.length >= 110 ? 'A' : note.content.length + note.title.length >= 75 ? 'B' : 'C';
-  const rule = QUEST_RULES[tier];
-  const due = new Date();
-  due.setHours(due.getHours() + (tier === 'A' ? 18 : tier === 'B' ? 12 : 8));
-  const bounty: Quest = {
-    id: `bounty-${note.id}`,
-    title: note.title,
-    category: 'bounties',
-    tier,
-    description: note.content,
-    status: 'available',
-    dueAt: due.toLocaleString('zh-CN', { hour12: false }),
-    reward: rule.onComplete,
-    icon: tier === 'A' ? '⚔️' : tier === 'B' ? '🧾' : '📜',
-    originNoteId: note.id,
+  return {
+    ...snapshot,
+    quests: snapshot.quests.map((quest) => {
+      if (quest.category !== 'daily' && quest.category !== 'dailies') return quest;
+      const completedYesterday = quest.status === 'completed' && quest.lastCompletedAt && localDateKey(new Date(quest.lastCompletedAt)) === last;
+      return {
+        ...quest,
+        category: 'daily',
+        status: 'available' as QuestStatus,
+        streak: completedYesterday ? (quest.streak ?? 0) + 1 : 0,
+      };
+    }),
+    system: { ...snapshot.system, lastDailyResetAt: new Date().toISOString() },
   };
-  return { ...snapshot, notes: snapshot.notes.filter((item) => item.id !== note.id), quests: [bounty, ...snapshot.quests] };
+}
+
+export function updateWizardName(snapshot: GameSnapshot, name: string): GameSnapshot {
+  return { ...snapshot, profile: { ...snapshot.profile, name: name.trim() || '见习小巫师' } };
+}
+
+export function createRawNote(snapshot: GameSnapshot, text: string): GameSnapshot {
+  const note: RawNote = { id: makeId('raw'), text: text.trim(), status: 'raw', createdAt: new Date().toISOString() };
+  if (!note.text) return snapshot;
+  return { ...snapshot, rawNotes: [note, ...snapshot.rawNotes] };
+}
+
+export function convertRawNote(snapshot: GameSnapshot, noteId: string, tier: QuestTier, stat: MagicStatKey, dueAt?: string): GameSnapshot {
+  const note = snapshot.rawNotes.find((item) => item.id === noteId);
+  if (!note) return snapshot;
+  const rule = QUEST_RULES[tier];
+  const quest: Quest = {
+    id: makeId('quest'),
+    title: note.text,
+    category: 'bounty',
+    tier,
+    stat,
+    description: '由魔法羽毛笔灵感便签炼化而来。',
+    status: 'available',
+    dueAt,
+    reward: { ...rule.onComplete, hpPenalty: rule.onOverdue.hpPenalty },
+    icon: STAT_META[stat].icon,
+    originNoteId: note.id,
+    createdAt: new Date().toISOString(),
+  };
+  return { ...snapshot, rawNotes: snapshot.rawNotes.filter((item) => item.id !== noteId), quests: [quest, ...snapshot.quests] };
+}
+
+export function addDailyQuest(snapshot: GameSnapshot, title: string, stat: MagicStatKey, tier: QuestTier = 'C'): GameSnapshot {
+  const rule = QUEST_RULES[tier];
+  const quest: Quest = {
+    id: makeId('daily'),
+    title: title.trim(),
+    category: 'daily',
+    tier,
+    stat,
+    description: '每日零点自动重置的修行。',
+    status: 'available',
+    reward: { ...rule.onComplete },
+    icon: STAT_META[stat].icon,
+    streak: 0,
+    createdAt: new Date().toISOString(),
+  };
+  if (!quest.title) return snapshot;
+  return { ...snapshot, quests: [quest, ...snapshot.quests] };
+}
+
+export function completeQuest(snapshot: GameSnapshot, questId: string) {
+  let reward = { exp: 0, gold: 0 };
+  const profileWeak = snapshot.profile.hp <= 0;
+  const quests = snapshot.quests.map((quest) => {
+    if (quest.id !== questId || quest.status === 'completed') return quest;
+    if (!profileWeak) reward = { exp: quest.reward.exp, gold: quest.reward.gold };
+    return { ...quest, status: 'completed' as QuestStatus, lastCompletedAt: new Date().toISOString() };
+  });
+  const target = snapshot.quests.find((quest) => quest.id === questId);
+  const stats = target && !profileWeak
+    ? snapshot.stats.map((stat) => (stat.key === (target.stat ?? 'INT') ? { ...stat, value: stat.value + reward.exp } : stat))
+    : snapshot.stats;
+  return {
+    snapshot: { ...snapshot, quests, stats, profile: levelProfile({ ...snapshot.profile, exp: snapshot.profile.exp + reward.exp, gold: snapshot.profile.gold + reward.gold }) },
+    reward,
+  };
+}
+
+export function applyOverduePenalty(snapshot: GameSnapshot, questId: string): GameSnapshot {
+  const quest = snapshot.quests.find((item) => item.id === questId);
+  if (!quest || quest.category === 'daily' || quest.category === 'dailies') return snapshot;
+  const shieldActive = snapshot.profile.shieldUntil ? new Date(snapshot.profile.shieldUntil).getTime() > Date.now() : false;
+  const penalty = shieldActive ? 0 : quest.reward.hpPenalty ?? QUEST_RULES[quest.tier].onOverdue.hpPenalty ?? 0;
+  return {
+    ...snapshot,
+    quests: snapshot.quests.map((item) => (item.id === questId ? { ...item, status: 'overdue' } : item)),
+    profile: { ...snapshot.profile, hp: Math.max(0, snapshot.profile.hp - penalty) },
+  };
+}
+
+export function addFinanceEntry(snapshot: GameSnapshot, input: { label: string; amount: number; type: FinanceType; memo?: string; tags: string[] }): GameSnapshot {
+  const entry: FinanceEntry = {
+    id: makeId('ledger'),
+    label: input.label.trim() || '未命名魔法账单',
+    amount: Math.max(0, Number(input.amount) || 0),
+    type: input.type,
+    memo: input.memo?.trim(),
+    tags: input.tags.length ? input.tags : [FINANCE_TAGS[0]],
+    createdAt: new Date().toISOString(),
+    category: 'magic',
+  };
+  return { ...snapshot, financeEntries: [entry, ...snapshot.financeEntries] };
+}
+
+export function getTodayExpense(entries: FinanceEntry[]) {
+  const today = localDateKey();
+  return entries
+    .filter((entry) => entry.type === 'expense' && localDateKey(new Date(entry.createdAt ?? Date.now())) === today)
+    .reduce((sum, entry) => sum + entry.amount, 0);
+}
+
+export function getCompletedToday(snapshot: GameSnapshot) {
+  const today = localDateKey();
+  return snapshot.quests.filter((quest) => quest.status === 'completed' && quest.lastCompletedAt && localDateKey(new Date(quest.lastCompletedAt)) === today).length;
 }
 
 export function applyScratchReward(snapshot: GameSnapshot, bizExp: number, gold: number): GameSnapshot {
-  if (snapshot.profile.hp <= 0) return snapshot;
-  const next = clone(snapshot);
-  next.profile.gold += gold;
-  next.stats = next.stats.map((stat) => (stat.key === 'BIZ' ? { ...stat, value: Math.min(stat.max, stat.value + bizExp) } : stat));
-  return next;
+  return {
+    ...snapshot,
+    profile: levelProfile({ ...snapshot.profile, exp: snapshot.profile.exp + bizExp, gold: snapshot.profile.gold + gold }),
+    stats: snapshot.stats.map((stat) => (stat.key === 'BIZ' ? { ...stat, value: stat.value + bizExp } : stat)),
+  };
 }
 
-export function purchaseStoreItem(snapshot: GameSnapshot, itemId: StoreItem['id']): GameSnapshot {
-  const item = findStoreItem(itemId);
-  if (!item || snapshot.profile.gold < item.price) return snapshot;
-  const next = clone(snapshot);
-  next.profile.gold -= item.price;
-  if (itemId === 'potion') next.profile.hp = next.profile.maxHp;
-  if (itemId === 'shield') next.profile.shieldUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  return next;
+export function createSettlementPayload(snapshot: GameSnapshot, bonusExp = 0): WebhookPayload {
+  return {
+    timestamp: new Date().toISOString(),
+    total_exp_gained: bonusExp,
+    total_gold_balance: snapshot.profile.gold,
+    total_expense_today: getTodayExpense(snapshot.financeEntries),
+    completed_tasks_count: getCompletedToday(snapshot),
+  };
 }
+
+export function purchaseSystemItem(snapshot: GameSnapshot, id: 'potion' | 'shield'): GameSnapshot {
+  const price = id === 'potion' ? 150 : 300;
+  if (snapshot.profile.gold < price) return snapshot;
+  if (id === 'potion') return { ...snapshot, profile: { ...snapshot.profile, gold: snapshot.profile.gold - price, hp: HP_FULL } };
+  return { ...snapshot, profile: { ...snapshot.profile, gold: snapshot.profile.gold - price, shieldUntil: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() } };
+}
+
+export function addCustomReward(snapshot: GameSnapshot, input: { name: string; cost: number; emoji: string }): GameSnapshot {
+  const reward: CustomReward = { id: makeId('wish'), name: input.name.trim() || '神秘心愿', cost: Math.max(1, Number(input.cost) || 1), emoji: input.emoji.trim() || '🎁', createdAt: new Date().toISOString() };
+  return { ...snapshot, customRewards: [reward, ...snapshot.customRewards] };
+}
+
+export function deleteCustomReward(snapshot: GameSnapshot, rewardId: string): GameSnapshot {
+  return { ...snapshot, customRewards: snapshot.customRewards.filter((reward) => reward.id !== rewardId) };
+}
+
+export function purchaseCustomReward(snapshot: GameSnapshot, rewardId: string): GameSnapshot {
+  const reward = snapshot.customRewards.find((item) => item.id === rewardId);
+  if (!reward || snapshot.profile.gold < reward.cost) return snapshot;
+  return { ...snapshot, profile: { ...snapshot.profile, gold: snapshot.profile.gold - reward.cost } };
+}
+
+
+

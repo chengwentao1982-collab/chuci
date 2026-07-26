@@ -1,303 +1,102 @@
-﻿import { useCallback, useEffect, useMemo, useState } from 'react';
-import { TopStatusBar } from './components/TopStatusBar';
-import { MagicRadar } from './components/MagicRadar';
-import { QuestBoard } from './components/QuestBoard';
-import { FinancePanel } from './components/FinancePanel';
-import { NavBar } from './components/NavBar';
-import { SettingsPage } from './components/SettingsPage';
-import { StorePanel } from './components/StorePanel';
-import { MagicHeader } from './components/MagicHeader';
-import { ParchmentForge } from './components/ParchmentForge';
+﻿
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent } from 'react';
 import { BacklashOverlay } from './components/BacklashOverlay';
-import { PwaRitualBar } from './components/PwaRitualBar';
-import { WelcomeModal } from './components/WelcomeModal';
-import { APP_VERSION, WELCOME_STORAGE_KEY } from './constants/app';
-import { DEFAULT_DAILY_BUDGET } from './constants/game';
-import { MOCK_GAME_SNAPSHOT } from './mocks/game';
-import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { usePwaInstallPrompt } from './hooks/usePwaInstallPrompt';
-import type { GameSnapshot, MagicNote, QuestAction } from './types/game';
-import {
-  applyScratchReward,
-  bootGameSession,
-  convertNoteToBounty,
-  persistSnapshot,
-  purchaseStoreItem,
-  resolveQuestAction,
-  updateContractSettings,
-} from './services/gameService';
+import { NavBar } from './components/NavBar';
+import { ScratchRewardModal } from './components/ScratchRewardModal';
+import { APP_NAV, APP_VERSION, FINANCE_TAGS, QUEST_RULES, STAT_META, STORE_ITEMS } from './constants/game';
+import { gameApi } from './services/api';
+import { addCustomReward, addDailyQuest, addFinanceEntry, applyScratchReward, completeQuest, convertRawNote, createRawNote, createSettlementPayload, deleteCustomReward, getTodayExpense, normalizeDailyReset, purchaseCustomReward, purchaseSystemItem, updateWizardName } from './services/gameService';
+import type { FinanceType, GameSnapshot, MagicStatKey, Quest, QuestTier, RawNote } from './types/game';
 
-const tabs = {
-  home: 'home',
-  quests: 'quests',
-  finance: 'finance',
-  store: 'store',
-  settings: 'settings',
-} as const;
+type TabId = (typeof APP_NAV)[number]['id'];
+type Toast = { id: string; exp: number; gold: number; label: string };
+const glass = 'border border-white/18 bg-white/12 shadow-2xl backdrop-blur-xl';
+const darkBtn = 'rounded-2xl border border-emerald-300/25 bg-slate-950/80 px-4 py-3 text-sm font-black text-emerald-100 shadow-[0_0_18px_rgba(16,185,129,.28)] active:scale-95';
+const pct = (v: number, m: number) => `${Math.min(100, Math.max(0, (v / Math.max(1, m)) * 100))}%`;
 
-type TabKey = keyof typeof tabs;
-
-type StoreItemId = 'potion' | 'shield';
-
-function readWelcomeSeen() {
-  if (typeof window === 'undefined') return true;
-  try {
-    return window.localStorage.getItem(WELCOME_STORAGE_KEY) === '1';
-  } catch {
-    return true;
-  }
+function EmptyState({ icon, title, copy }: { icon: string; title: string; copy: string }) {
+  return <div className="rounded-[2rem] border border-dashed border-white/25 bg-white/10 p-8 text-center text-white shadow-inner backdrop-blur"><div className="mx-auto flex h-24 w-24 items-center justify-center rounded-full border border-gold/30 bg-slate-950/20 text-5xl shadow-gold animate-float">{icon}</div><h3 className="mt-5 text-xl font-black">{title}</h3><p className="mt-2 text-sm leading-6 text-white/70">{copy}</p></div>;
 }
-
-function markWelcomeSeen() {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(WELCOME_STORAGE_KEY, '1');
-  } catch {
-    // noop
-  }
+function MiniMeter({ label, value, max, tone = 'from-emerald-300 to-gold' }: { label: string; value: number; max: number; tone?: string }) {
+  return <div><div className="mb-1 flex justify-between text-[10px] font-black uppercase tracking-[0.18em] text-white/70"><span>{label}</span><span>{Math.round(value)}/{Math.round(max)}</span></div><div className="h-2.5 overflow-hidden rounded-full bg-slate-950/35 ring-1 ring-white/10"><div className={`h-full rounded-full bg-gradient-to-r ${tone} transition-all duration-500`} style={{ width: pct(value, max) }} /></div></div>;
+}
+function Confetti({ show }: { show: boolean }) {
+  if (!show) return null;
+  return <div className="pointer-events-none fixed inset-0 z-[60] overflow-hidden">{Array.from({ length: 70 }).map((_, i) => <span key={i} className="absolute top-[-8%] text-xl animate-[confettiFall_1.9s_ease-out_forwards]" style={{ left: `${(i * 37) % 100}%`, animationDelay: `${(i % 12) * .06}s`, transform: `rotate(${i * 31}deg)` }}>{['✨','💎','🎉','⭐','🍬'][i % 5]}</span>)}<div className="absolute inset-x-6 top-1/3 rounded-[2rem] border border-gold/35 bg-slate-950/65 p-6 text-center shadow-gold backdrop-blur-md"><div className="text-5xl">🎊</div><h2 className="mt-2 text-2xl font-black">现实心愿已兑换！</h2><p className="mt-2 text-sm text-white/75">去享受奖励吧，巫师大人。</p></div></div>;
+}
+function Toasts({ items }: { items: Toast[] }) {
+  return <div className="pointer-events-none fixed inset-x-0 top-24 z-50 flex flex-col items-center gap-2">{items.map((t) => <div key={t.id} className="animate-[rewardPop_1.8s_ease-out_forwards] rounded-full border border-gold/50 bg-slate-950/75 px-5 py-3 text-sm font-black text-white shadow-gold backdrop-blur-md">{t.label} +{t.exp} EXP · +{t.gold} 金币 ✨</div>)}</div>;
+}
+function HomeProfile({ s, rename }: { s: GameSnapshot; rename: (name: string) => void }) {
+  const [edit, setEdit] = useState(false); const [draft, setDraft] = useState(s.profile.name); useEffect(() => setDraft(s.profile.name), [s.profile.name]);
+  return <section className={`${glass} relative overflow-hidden rounded-[2rem] p-4 text-white`}><div className="absolute inset-0 -z-10 bg-[radial-gradient(circle_at_top_right,rgba(255,215,106,.28),transparent_34%),radial-gradient(circle_at_10%_10%,rgba(114,242,199,.24),transparent_28%)]" /><div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-black uppercase tracking-[0.32em] text-white/60">WIZARD PROFILE</p><div className="mt-1 flex items-center gap-2">{edit ? <input value={draft} onChange={(e) => setDraft(e.target.value)} onBlur={() => { setEdit(false); rename(draft); }} onKeyDown={(e) => { if (e.key === 'Enter') { setEdit(false); rename(draft); } }} autoFocus className="w-44 rounded-xl border border-gold/35 bg-slate-950/35 px-3 py-2 text-lg font-black outline-none" /> : <h1 className="text-2xl font-black drop-shadow">{s.profile.name}</h1>}<button onClick={() => setEdit(true)} className="rounded-full border border-gold/35 bg-gold/20 px-2 py-1 text-sm shadow-gold" aria-label="编辑角色名">🪶</button></div><p className="mt-1 text-xs text-white/65">Lv.{s.profile.level} · 真正零状态起步的魔法学院档案</p></div><div className="rounded-2xl border border-gold/35 bg-slate-950/30 px-4 py-3 text-right shadow-gold"><p className="text-[10px] font-black tracking-[0.28em] text-gold/80">GOLD</p><p className="text-2xl font-black text-gold">{s.profile.gold}</p></div></div><div className="mt-4 grid gap-3"><MiniMeter label="HP" value={s.profile.hp} max={s.profile.maxHp} tone="from-ruby to-rose-300" /><MiniMeter label="EXP" value={s.profile.exp} max={s.profile.expToNextLevel} tone="from-cyan-200 to-magic-mint" /></div></section>;
+}
+function RealmStatus({ s }: { s: GameSnapshot }) {
+  return <section className={`${glass} rounded-[2rem] p-4 text-white`}><p className="text-[10px] font-black uppercase tracking-[0.32em] text-white/60">REALM STATUS</p><div className="mt-3 grid grid-cols-4 gap-2">{s.stats.map((st) => <div key={st.key} className="rounded-2xl border border-white/15 bg-slate-950/22 p-3 text-center"><div className="text-2xl">{st.icon}</div><p className="mt-1 text-[10px] font-black text-white/65">{st.key}</p><p className="text-lg font-black" style={{ color: st.accent }}>{st.value}</p></div>)}</div></section>;
+}
+function QuestCard({ q, complete }: { q: Quest; complete: (id: string) => void }) {
+  const [open, setOpen] = useState(false); const sx = useRef(0); const [dx, setDx] = useState(0); const done = q.status === 'completed';
+  const up = () => { if (dx > 76) complete(q.id); setDx(0); sx.current = 0; };
+  return <article onPointerDown={(e: PointerEvent<HTMLElement>) => { sx.current = e.clientX; }} onPointerMove={(e) => sx.current && setDx(Math.max(0, Math.min(120, e.clientX - sx.current)))} onPointerUp={up} onPointerCancel={up} className={`relative touch-pan-y rounded-[1.45rem] border p-3 text-white transition ${done ? 'border-emerald-200/30 bg-emerald-400/15' : 'border-white/16 bg-white/12'}`} style={{ transform: `translateX(${dx}px)` }}><div className="absolute inset-y-2 left-2 -z-10 flex items-center rounded-2xl bg-emerald-400/25 px-4 text-xs font-black">右滑完成 ✨</div><div className="flex items-center gap-3"><div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-slate-950/30 text-2xl">{STAT_META[q.stat ?? 'INT']?.icon ?? '📜'}</div><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><h3 className="truncate text-sm font-black">{q.title}</h3>{q.category === 'daily' && (q.streak ?? 0) >= 3 && <span className="rounded-full bg-orange-500/25 px-2 py-0.5 text-[10px] font-black text-orange-100">🔥 x{q.streak}</span>}</div><p className="mt-1 text-[11px] text-white/60">{q.category === 'daily' ? '日常修行' : '悬赏委托'} · {q.tier}级 · {STAT_META[q.stat ?? 'INT']?.label}</p></div><button onClick={() => complete(q.id)} disabled={done} className="rounded-xl bg-gold px-3 py-2 text-xs font-black text-amber-950 disabled:opacity-45">{done ? '已完成' : '完成'}</button></div><button onClick={() => setOpen(!open)} className="mt-2 text-[11px] font-bold text-gold/85">{open ? '收起奖惩详情 ▲' : '展开奖惩详情 ▼'}</button>{open && <div className="mt-2 rounded-2xl border border-white/10 bg-slate-950/25 p-3 text-xs leading-6 text-white/72"><p>{q.description || '一份等待被漂亮解决的魔法任务。'}</p><p className="font-black text-gold">完成 +{q.reward.exp} EXP / +{q.reward.gold} 金币 {q.reward.hpPenalty ? `· 逾期 -${q.reward.hpPenalty} HP` : ''}</p></div>}</article>;
+}
+function Adventure({ s, rename, complete, addDaily }: { s: GameSnapshot; rename: (name: string) => void; complete: (id: string) => void; addDaily: (t: string, st: MagicStatKey) => void }) {
+  const [filter, setFilter] = useState<MagicStatKey | 'ALL'>('ALL'); const [title, setTitle] = useState(''); const [stat, setStat] = useState<MagicStatKey>('INT');
+  const quests = s.quests.filter((q) => q.status !== 'overdue' && (filter === 'ALL' || q.stat === filter));
+  return <div className="space-y-4"><HomeProfile s={s} rename={rename} /><RealmStatus s={s} /><section className={`${glass} rounded-[2rem] p-3 text-white`}><div className="grid grid-cols-5 gap-2"><button onClick={() => setFilter('ALL')} className={`rounded-2xl px-2 py-3 text-xs font-black ${filter === 'ALL' ? 'bg-gold text-amber-950' : 'bg-white/10'}`}>✨全部</button>{(Object.keys(STAT_META) as MagicStatKey[]).map((k) => <button key={k} onClick={() => setFilter(k)} className={`rounded-2xl px-1 py-3 text-xs font-black ${filter === k ? 'bg-gold text-amber-950 shadow-gold' : 'bg-white/10'}`}>{STAT_META[k].icon}<br />{k}</button>)}</div></section><section className={`${glass} rounded-[2rem] p-4 text-white`}><p className="text-[10px] font-black uppercase tracking-[0.32em] text-white/60">Habit Forge</p><h2 className="text-xl font-black">日常修行循环</h2><form onSubmit={(e) => { e.preventDefault(); addDaily(title, stat); setTitle(''); }} className="mt-3 grid grid-cols-[1fr_auto_auto] gap-2"><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="晨跑 / 背单词 / 写代码" className="min-w-0 rounded-2xl border border-white/15 bg-slate-950/25 px-4 py-3 text-sm outline-none" /><select value={stat} onChange={(e) => setStat(e.target.value as MagicStatKey)} className="rounded-2xl border border-white/15 bg-slate-950/80 px-2 text-xs font-black outline-none">{Object.keys(STAT_META).map((k) => <option key={k}>{k}</option>)}</select><button className="rounded-2xl bg-gold px-4 py-3 text-sm font-black text-amber-950">+</button></form></section><section className="space-y-3">{quests.length ? quests.map((q) => <QuestCard key={q.id} q={q} complete={complete} />) : <EmptyState icon="🦉" title="深渊异常平静" copy="今天没有待处理的悬赏。也许可以去委托页写下一张灵感羊皮纸。" />}</section></div>;
+}
+function TierModal({ note, close, confirmTier }: { note: RawNote; close: () => void; confirmTier: (t: QuestTier, st: MagicStatKey) => void }) {
+  const [tier, setTier] = useState<QuestTier>('C'); const [stat, setStat] = useState<MagicStatKey>('INT');
+  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-md"><div className="w-full max-w-md rounded-[2rem] border border-gold/35 bg-gradient-to-br from-[#fff4ca] to-[#f2c879] p-5 text-amber-950 shadow-gold"><p className="text-xs font-black uppercase tracking-[0.3em] text-amber-800/70">Alchemy Grading</p><h2 className="mt-2 text-2xl font-black">给委托定级</h2><p className="mt-2 rounded-2xl bg-white/35 p-3 text-sm font-bold">{note.text}</p><div className="mt-4 grid grid-cols-4 gap-2">{(['S','A','B','C'] as QuestTier[]).map((x) => <button key={x} onClick={() => setTier(x)} className={`rounded-2xl px-3 py-3 font-black ${tier === x ? 'bg-amber-950 text-gold' : 'bg-white/45'}`}>{x}<br /><span className="text-[10px]">{QUEST_RULES[x].durationLabel}</span></button>)}</div><div className="mt-3 grid grid-cols-4 gap-2">{(Object.keys(STAT_META) as MagicStatKey[]).map((k) => <button key={k} onClick={() => setStat(k)} className={`rounded-2xl px-2 py-3 text-xs font-black ${stat === k ? 'bg-emerald-600 text-white' : 'bg-white/45'}`}>{STAT_META[k].icon}<br />{k}</button>)}</div><div className="mt-5 grid grid-cols-2 gap-3"><button onClick={close} className="rounded-2xl bg-white/45 px-4 py-3 font-black">取消</button><button onClick={() => confirmTier(tier, stat)} className="rounded-2xl bg-amber-950 px-4 py-3 font-black text-gold">炼化</button></div></div></div>;
+}
+function Pipeline({ s, create, convert }: { s: GameSnapshot; create: (text: string) => void; convert: (id: string, t: QuestTier, st: MagicStatKey) => void }) {
+  const [text, setText] = useState(''); const [note, setNote] = useState<RawNote | null>(null);
+  const drop = (e: DragEvent<HTMLDivElement>) => { e.preventDefault(); const id = e.dataTransfer.getData('text/plain'); const n = s.rawNotes.find((x) => x.id === id); if (n) setNote(n); };
+  return <div className="space-y-4 pb-28"><section className="sticky top-3 z-20 rounded-[2rem] border border-gold/30 bg-slate-950/60 p-3 text-white shadow-gold backdrop-blur-xl"><form onSubmit={(e) => { e.preventDefault(); create(text); setText(''); }} className="flex gap-2"><span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gold/20 text-2xl">🪶</span><input value={text} onChange={(e) => setText(e.target.value)} placeholder="回车捕获灵感：写报告 / 复盘 / 预约牙医..." className="min-w-0 flex-1 rounded-2xl border border-white/15 bg-white/10 px-4 text-sm outline-none placeholder:text-white/42" /></form></section><section className="grid gap-3">{s.rawNotes.length ? s.rawNotes.map((n) => <article key={n.id} draggable onDragStart={(e) => e.dataTransfer.setData('text/plain', n.id)} className="cursor-grab rounded-[1.5rem] border border-amber-900/20 bg-parchment-texture p-4 text-amber-950 shadow-xl active:cursor-grabbing"><p className="text-xs font-black uppercase tracking-[0.25em] text-amber-800/55">RAW PARCHMENT</p><h3 className="mt-2 font-black">{n.text}</h3><p className="mt-3 text-xs text-amber-900/70">长按拖到下方炼金炉，定级后移入冒险 Tab。</p></article>) : <EmptyState icon="🪶" title="羽毛笔正在打盹" copy="输入一个念头并回车，它会先变成未炼化羊皮纸，不携带任何奖励。" />}</section><div onDragOver={(e) => e.preventDefault()} onDrop={drop} className="fixed inset-x-4 bottom-24 z-20 mx-auto max-w-3xl rounded-[2rem] border border-emerald-200/35 bg-[radial-gradient(circle,rgba(52,211,153,.36),rgba(15,23,42,.92)_62%)] p-4 text-center text-white shadow-glow backdrop-blur-xl"><div className="text-4xl animate-pulse">🧪</div><p className="mt-1 text-sm font-black">炼金炉常驻中 · 拖入便签开始定级</p></div>{note && <TierModal note={note} close={() => setNote(null)} confirmTier={(t, st) => { convert(note.id, t, st); setNote(null); }} />}</div>;
+}
+function Alchemy({ s, add, seal }: { s: GameSnapshot; add: (i: { label: string; amount: number; type: FinanceType; memo?: string; tags: string[] }) => void; seal: () => void }) {
+  const [open, setOpen] = useState(false); const [form, setForm] = useState({ label: '', amount: '', type: 'expense' as FinanceType, memo: '', tags: [FINANCE_TAGS[0]] });
+  const total = getTodayExpense(s.financeEntries); const remain = s.dailyBudget - total; const today = s.financeEntries.filter((e) => new Date(e.createdAt ?? Date.now()).toDateString() === new Date().toDateString());
+  const tag = (t: string) => setForm((f) => ({ ...f, tags: f.tags.includes(t) ? f.tags.filter((x) => x !== t) : [...f.tags, t] }));
+  return <div className="space-y-4 pb-24"><section className={`${glass} rounded-[2rem] p-4 text-white`}><div className="grid grid-cols-3 gap-2 text-center"><div className="rounded-2xl bg-slate-950/25 p-3"><p className="text-[10px] text-white/60">今日总支出</p><p className="text-xl font-black text-ruby">¥{total.toFixed(1)}</p></div><div className="rounded-2xl bg-slate-950/25 p-3"><p className="text-[10px] text-white/60">剩余额度</p><p className="text-xl font-black text-gold">¥{remain.toFixed(1)}</p></div><button onClick={seal} className="rounded-2xl bg-gold p-3 text-sm font-black text-amber-950 shadow-gold">封账</button></div></section><section className="space-y-3">{today.length ? today.map((e) => <article key={e.id} className="rounded-[1.45rem] border border-white/15 bg-white/12 p-4 text-white backdrop-blur"><div className="flex justify-between gap-3"><div><h3 className="font-black">{e.label}</h3><p className="mt-1 text-xs text-white/60">{e.memo || '无账单便签'}</p></div><p className={e.type === 'expense' ? 'font-black text-ruby' : 'font-black text-emerald-200'}>{e.type === 'expense' ? '-' : '+'}¥{e.amount}</p></div><div className="mt-3 flex flex-wrap gap-2">{(e.tags ?? []).map((t) => <span key={t} className="rounded-full bg-slate-950/25 px-2 py-1 text-[10px] font-bold text-white/75">{t}</span>)}</div></article>) : <EmptyState icon="🌑" title="账本魔法阵熄灭了" copy="今日还没有真实账单。点击右下角 + 记一笔 唤醒炼金台。" />}</section><button onClick={() => setOpen(true)} className="fixed bottom-28 right-5 z-30 rounded-full border border-gold/45 bg-gold px-5 py-4 text-sm font-black text-amber-950 shadow-gold active:scale-95">+ 记一笔</button>{open && <div className="fixed inset-0 z-50 flex items-end bg-slate-950/60 backdrop-blur-sm sm:items-center sm:justify-center"><form onSubmit={(e) => { e.preventDefault(); add({ label: form.label, amount: Number(form.amount), type: form.type, memo: form.memo, tags: form.tags }); setForm({ label: '', amount: '', type: 'expense', memo: '', tags: [FINANCE_TAGS[0]] }); setOpen(false); }} className="w-full rounded-t-[2rem] border border-white/20 bg-slate-900 p-5 text-white shadow-2xl sm:max-w-md sm:rounded-[2rem]"><h2 className="text-xl font-black">结构化记账台</h2><div className="mt-4 grid gap-3"><input value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} placeholder="名称" className="rounded-2xl bg-white/10 px-4 py-3 outline-none" /><input value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} inputMode="decimal" placeholder="金额" className="rounded-2xl bg-white/10 px-4 py-3 outline-none" /><select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value as FinanceType })} className="rounded-2xl bg-slate-950 px-4 py-3 outline-none"><option value="expense">支出</option><option value="income">收入</option></select><textarea value={form.memo} onChange={(e) => setForm({ ...form, memo: e.target.value })} placeholder="账单便签 Memo" className="min-h-20 rounded-2xl bg-white/10 px-4 py-3 outline-none" /></div><div className="mt-3 flex flex-wrap gap-2">{FINANCE_TAGS.map((t) => <button type="button" key={t} onClick={() => tag(t)} className={`rounded-full px-3 py-2 text-xs font-bold ${form.tags.includes(t) ? 'bg-gold text-amber-950' : 'bg-white/10 text-white/75'}`}>{t}</button>)}</div><div className="mt-5 grid grid-cols-2 gap-3"><button type="button" onClick={() => setOpen(false)} className="rounded-2xl bg-white/10 px-4 py-3 font-black">取消</button><button className="rounded-2xl bg-gold px-4 py-3 font-black text-amber-950">保存</button></div></form></div>}</div>;
+}
+function Store({ s, buySystem, addWish, buyWish, deleteWish }: { s: GameSnapshot; buySystem: (id: 'potion' | 'shield') => void; addWish: (i: { name: string; cost: number; emoji: string }) => void; buyWish: (id: string) => void; deleteWish: (id: string) => void }) {
+  const [open, setOpen] = useState(false); const [w, setW] = useState({ name: '', cost: '', emoji: '🎁' }); const timer = useRef<number | undefined>(undefined);
+  return <div className="space-y-4 pb-24"><section className={`${glass} rounded-[2rem] p-4 text-white`}><div className="flex items-center justify-between"><div><p className="text-[10px] font-black uppercase tracking-[0.32em] text-white/60">TREASURY</p><p className="text-3xl font-black text-gold">{s.profile.gold} 金币</p></div><div className="w-28"><MiniMeter label="HP" value={s.profile.hp} max={s.profile.maxHp} tone="from-ruby to-rose-300" /></div></div></section><section className={`${glass} rounded-[2rem] p-4 text-white`}><h2 className="text-xl font-black">系统炼金坊</h2><div className="mt-3 grid gap-3 sm:grid-cols-2">{STORE_ITEMS.map((it) => <article key={it.id} className="rounded-[1.5rem] border border-white/15 bg-slate-950/22 p-4"><h3 className="font-black">{it.id === 'potion' ? '🧪' : '🛡️'} {it.name}</h3><p className="mt-1 text-xs text-white/65">{it.effect}</p><button onClick={() => buySystem(it.id)} className="mt-3 rounded-2xl bg-gold px-4 py-2 text-sm font-black text-amber-950">{it.price} 金币</button></article>)}</div></section><section className={`${glass} rounded-[2rem] p-4 text-white`}><div className="flex items-center justify-between"><h2 className="text-xl font-black">现实许愿池</h2><button onClick={() => setOpen(true)} className="rounded-2xl bg-gold px-3 py-2 text-xs font-black text-amber-950">+ 上架新心愿</button></div><div className="mt-3 grid gap-3">{s.customRewards.length ? s.customRewards.map((r) => <article key={r.id} onPointerDown={() => { timer.current = window.setTimeout(() => { if (confirm(`下架 ${r.name}？`)) deleteWish(r.id); }, 650); }} onPointerUp={() => window.clearTimeout(timer.current)} onPointerCancel={() => window.clearTimeout(timer.current)} className="flex items-center justify-between rounded-[1.5rem] border border-white/15 bg-white/10 p-4"><div className="flex items-center gap-3"><span className="text-3xl">{r.emoji}</span><div><h3 className="font-black">{r.name}</h3><p className="text-xs text-white/60">长按可下架</p></div></div><button onClick={() => buyWish(r.id)} className="rounded-2xl bg-emerald-300 px-3 py-2 text-sm font-black text-emerald-950">{r.cost} 金币</button></article>) : <EmptyState icon="🎁" title="许愿池还没投币" copy="上架一个现实奖励：奶茶、游戏时间、看一场电影，然后用金币认真兑换。" />}</div></section>{open && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur"><form onSubmit={(e) => { e.preventDefault(); addWish({ name: w.name, cost: Number(w.cost), emoji: w.emoji }); setW({ name: '', cost: '', emoji: '🎁' }); setOpen(false); }} className="w-full max-w-md rounded-[2rem] bg-slate-900 p-5 text-white"><h2 className="text-xl font-black">上架新心愿</h2><div className="mt-4 grid gap-3"><input value={w.emoji} onChange={(e) => setW({ ...w, emoji: e.target.value })} className="rounded-2xl bg-white/10 px-4 py-3 outline-none" placeholder="Emoji" /><input value={w.name} onChange={(e) => setW({ ...w, name: e.target.value })} className="rounded-2xl bg-white/10 px-4 py-3 outline-none" placeholder="名称" /><input value={w.cost} onChange={(e) => setW({ ...w, cost: e.target.value })} className="rounded-2xl bg-white/10 px-4 py-3 outline-none" inputMode="numeric" placeholder="消耗金币" /></div><div className="mt-5 grid grid-cols-2 gap-3"><button type="button" onClick={() => setOpen(false)} className="rounded-2xl bg-white/10 px-4 py-3 font-black">取消</button><button className="rounded-2xl bg-gold px-4 py-3 font-black text-amber-950">上架</button></div></form></div>}</div>;
+}
+function Settings({ s, save, ping, exp, imp, clear }: { s: GameSnapshot; save: (u: string, t: string) => void; ping: (u: string, t: string) => void; exp: () => void; imp: (f: File) => void; clear: () => void }) {
+  const [url, setUrl] = useState(s.contract.webhookUrl); const [token, setToken] = useState(s.contract.token); useEffect(() => { setUrl(s.contract.webhookUrl); setToken(s.contract.token); }, [s.contract.webhookUrl, s.contract.token]);
+  return <div className="space-y-4 pb-24 text-white"><section className={`${glass} rounded-[2rem] p-5`}><p className="text-[10px] font-black uppercase tracking-[0.32em] text-emerald-200/75">Magic Contract</p><h1 className="mt-1 text-2xl font-black">后台与 Coze/飞书就绪</h1><div className="mt-4 grid gap-3"><input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Webhook URL" className="rounded-2xl border border-emerald-300/20 bg-slate-950/55 px-4 py-3 outline-none" /><input value={token} onChange={(e) => setToken(e.target.value)} placeholder="Token (可选)" className="rounded-2xl border border-emerald-300/20 bg-slate-950/55 px-4 py-3 outline-none" /></div><div className="mt-4 grid grid-cols-2 gap-3"><button onClick={() => save(url, token)} className={darkBtn}>保存 Webhook</button><button onClick={() => ping(url, token)} className={darkBtn}>测试连接</button></div>{s.contract.lastPing && <p className={`mt-3 rounded-2xl px-4 py-3 text-sm font-bold ${s.contract.lastPing.ok ? 'bg-emerald-400/15 text-emerald-100' : 'bg-ruby/15 text-rose-100'}`}>{s.contract.lastPing.ok ? '🟢' : '🔴'} {s.contract.lastPing.message}</p>}</section><section className={`${glass} rounded-[2rem] p-5`}><h2 className="text-xl font-black">时空存档</h2><p className="mt-2 text-sm leading-6 text-white/65">导出/导入会覆盖本地 LocalStorage，用于换机或上线前备份。</p><div className="mt-4 grid gap-3"><button onClick={exp} className={darkBtn}>导出 magic_backup.json</button><label className={`${darkBtn} text-center`}>上传 JSON 覆盖还原<input type="file" accept="application/json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) imp(f); }} /></label><button onClick={clear} className="rounded-2xl border border-red-300/25 bg-red-950/75 px-4 py-3 text-sm font-black text-red-100 shadow-ruby">⚠ 清除所有缓存 / 重置零状态</button></div></section><footer className="rounded-[1.5rem] border border-white/10 bg-slate-950/25 p-4 text-center text-xs text-white/55">{APP_VERSION} · API-First · 数据默认留在本机，Webhook 只在你配置后发送。</footer></div>;
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<(typeof tabs)[TabKey]>('home');
-  const [game, setGame] = useState<GameSnapshot>(MOCK_GAME_SNAPSHOT);
-  const [visualGame, setVisualGame] = useState<GameSnapshot>(MOCK_GAME_SNAPSHOT);
-  const [showBacklash, setShowBacklash] = useState(false);
-  const [isBooting, setIsBooting] = useState(true);
-  const [isSavingSettings, setIsSavingSettings] = useState(false);
-  const [showWelcome, setShowWelcome] = useState(false);
-  const [contractDraft, setContractDraft] = useState({
-    webhookUrl: MOCK_GAME_SNAPSHOT.contract.webhookUrl,
-    token: MOCK_GAME_SNAPSHOT.contract.token,
-  });
-
-  const online = useOnlineStatus();
-  const { canInstall, installBusy, dismissInstall, promptInstall } = usePwaInstallPrompt();
-
-  const skills = useMemo(() => visualGame.stats, [visualGame.stats]);
-  const totalQuests = visualGame.quests.length;
-  const convertedNotes = useMemo(() => MOCK_GAME_SNAPSHOT.notes.length - visualGame.notes.length, [visualGame.notes.length]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | null = null;
-
-    const init = async () => {
-      setIsBooting(true);
-      const boot = await bootGameSession();
-      if (cancelled) return;
-
-      setGame(boot.snapshot);
-      setContractDraft(boot.snapshot.contract);
-
-      if (boot.backlash && boot.previousSnapshot) {
-        setVisualGame(boot.previousSnapshot);
-        setShowBacklash(true);
-        timer = window.setTimeout(() => {
-          if (cancelled) return;
-          setVisualGame(boot.snapshot);
-          setShowBacklash(false);
-          setIsBooting(false);
-        }, 1700);
-      } else {
-        setVisualGame(boot.snapshot);
-        setShowBacklash(false);
-        setIsBooting(false);
-      }
-    };
-
-    void init();
-
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isBooting && !showBacklash && !showWelcome && !readWelcomeSeen()) {
-      setShowWelcome(true);
-    }
-  }, [isBooting, showBacklash, showWelcome]);
-
-  const closeWelcome = useCallback(() => {
-    markWelcomeSeen();
-    setShowWelcome(false);
-  }, []);
-
-  const commitSnapshot = useCallback(
-    async (next: GameSnapshot) => {
-      setGame(next);
-      if (!showBacklash) setVisualGame(next);
-      await persistSnapshot(next);
-    },
-    [showBacklash],
-  );
-
-  const handleQuestAction = useCallback(
-    async (questId: string, action: QuestAction) => {
-      if (showBacklash || isBooting) return;
-      const next = resolveQuestAction(game, questId, action);
-      if (next === game) return;
-      await commitSnapshot(next);
-    },
-    [commitSnapshot, game, isBooting, showBacklash],
-  );
-
-  const handleConvertNote = useCallback(
-    async (note: MagicNote) => {
-      if (showBacklash || isBooting) return;
-      const next = convertNoteToBounty(game, note);
-      await commitSnapshot(next);
-    },
-    [commitSnapshot, game, isBooting, showBacklash],
-  );
-
-  const handleApplyBonus = useCallback(
-    async (bizExp: number, gold: number) => {
-      if (showBacklash || isBooting) return;
-      const next = applyScratchReward(game, bizExp, gold);
-      await commitSnapshot(next);
-    },
-    [commitSnapshot, game, isBooting, showBacklash],
-  );
-
-  const handlePurchaseItem = useCallback(
-    async (itemId: StoreItemId) => {
-      if (showBacklash || isBooting) return;
-      const next = purchaseStoreItem(game, itemId);
-      if (next === game) return;
-      await commitSnapshot(next);
-    },
-    [commitSnapshot, game, isBooting, showBacklash],
-  );
-
-  const handleSaveContract = useCallback(async () => {
-    if (showBacklash || isBooting) return;
-    setIsSavingSettings(true);
-    try {
-      const saved = await updateContractSettings(contractDraft.webhookUrl, contractDraft.token);
-      const next = { ...game, contract: saved.contract };
-      await commitSnapshot(next);
-      setContractDraft(saved.contract);
-    } finally {
-      setIsSavingSettings(false);
-    }
-  }, [commitSnapshot, contractDraft.token, contractDraft.webhookUrl, game, isBooting, showBacklash]);
-
-  const handleInstall = useCallback(async () => {
-    await promptInstall();
-  }, [promptInstall]);
-
-  return (
-    <div className="min-h-screen bg-academy-gradient text-white">
-      <MagicHeader />
-      <BacklashOverlay visible={showBacklash} />
-      <WelcomeModal open={showWelcome && !showBacklash} onClose={closeWelcome} />
-      <main className="relative mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-4 px-4 pb-28 pt-4 sm:px-6 lg:px-8">
-        <TopStatusBar profile={visualGame.profile} />
-
-        <PwaRitualBar
-          online={online}
-          canInstall={canInstall}
-          onInstall={handleInstall}
-          onDismissInstall={dismissInstall}
-          installBusy={installBusy}
-        />
-
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[1.5rem] border border-white/15 bg-white/8 px-4 py-3 text-xs text-white/75 backdrop-blur-md">
-          <span className="uppercase tracking-[0.35em]">Offline First · Local Save</span>
-          <span className="rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[11px] tracking-[0.3em]">{APP_VERSION}</span>
-        </div>
-
-        {activeTab === 'home' && (
-          <>
-            <section className="grid gap-4 lg:grid-cols-[1fr_1.1fr]">
-              <MagicRadar stats={skills} />
-              <div className="space-y-4">
-                <div className="rounded-[2rem] border border-white/20 bg-slate-950/25 p-4 shadow-2xl backdrop-blur-md">
-                  <p className="text-xs uppercase tracking-[0.4em] text-white/70">Academy Notes</p>
-                  <h2 className="mt-2 text-xl font-bold">洛克王国魔法学院风 · 自律冒险 MVP</h2>
-                  <p className="mt-3 text-sm leading-7 text-white/78">
-                    这个版本已经把待办、记账、习惯、商店与 PWA 安装打通；后续只需要接入真实后端，就能平滑升级成可扩展的 API-First 应用。
-                  </p>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-[1.75rem] border border-white/15 bg-white/10 p-4 backdrop-blur">
-                    <p className="text-xs uppercase tracking-[0.3em] text-cyan-100/70">Daily Mode</p>
-                    <p className="mt-2 text-3xl font-black text-cyan-50">{DEFAULT_DAILY_BUDGET}</p>
-                    <p className="mt-1 text-sm text-cyan-50/80">今日支出安全线</p>
-                  </div>
-                  <div className="rounded-[1.75rem] border border-white/15 bg-white/10 p-4 backdrop-blur">
-                    <p className="text-xs uppercase tracking-[0.3em] text-amber-100/70">Contract Gate</p>
-                    <p className="mt-2 text-3xl font-black text-amber-50">API</p>
-                    <p className="mt-1 text-sm text-amber-50/80">Webhook / Token 预留</p>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <ParchmentForge notes={visualGame.notes} onConvertNote={handleConvertNote} />
-
-            <QuestBoard quests={visualGame.quests} onAction={handleQuestAction} />
-
-            <FinancePanel entries={visualGame.financeEntries} budget={visualGame.dailyBudget} onApplyBonus={handleApplyBonus} />
-
-            <section className="rounded-[2rem] border border-white/20 bg-white/10 p-4 text-white shadow-2xl backdrop-blur-md">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.4em] text-white/70">System Totals</p>
-                  <h2 className="mt-1 text-xl font-bold">当前战斗态势</h2>
-                </div>
-                <div className="rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs text-white/75">便签已炼化 {convertedNotes} 张</div>
-              </div>
-              <div className="mt-4 grid gap-3 sm:grid-cols-3">
-                <div className="rounded-2xl border border-white/15 bg-slate-950/25 p-3">
-                  <p className="text-xs text-white/70">当前任务总数</p>
-                  <p className="mt-1 text-3xl font-black text-white">{totalQuests}</p>
-                </div>
-                <div className="rounded-2xl border border-white/15 bg-slate-950/25 p-3">
-                  <p className="text-xs text-white/70">待炼化便签</p>
-                  <p className="mt-1 text-3xl font-black text-white">{visualGame.notes.length}</p>
-                </div>
-                <div className="rounded-2xl border border-white/15 bg-slate-950/25 p-3">
-                  <p className="text-xs text-white/70">今日金币</p>
-                  <p className="mt-1 text-3xl font-black text-gold">{visualGame.profile.gold}</p>
-                </div>
-              </div>
-            </section>
-          </>
-        )}
-
-        {activeTab === 'quests' && <QuestBoard quests={visualGame.quests} onAction={handleQuestAction} />}
-        {activeTab === 'finance' && <FinancePanel entries={visualGame.financeEntries} budget={visualGame.dailyBudget} onApplyBonus={handleApplyBonus} />}
-        {activeTab === 'store' && (
-          <StorePanel
-            gold={visualGame.profile.gold}
-            hp={visualGame.profile.hp}
-            maxHp={visualGame.profile.maxHp}
-            shieldUntil={visualGame.profile.shieldUntil}
-            onPurchase={handlePurchaseItem}
-          />
-        )}
-        {activeTab === 'settings' && (
-          <SettingsPage
-            webhookUrl={contractDraft.webhookUrl}
-            token={contractDraft.token}
-            onWebhookUrlChange={(value) => setContractDraft((current) => ({ ...current, webhookUrl: value }))}
-            onTokenChange={(value) => setContractDraft((current) => ({ ...current, token: value }))}
-            onSave={handleSaveContract}
-            isSaving={isSavingSettings}
-            appVersion={APP_VERSION}
-          />
-        )}
-
-        <footer className="rounded-[1.5rem] border border-white/10 bg-slate-950/20 px-4 py-3 text-center text-[11px] leading-6 text-white/55 backdrop-blur-sm">
-          离线优先 · 本地存储 · {APP_VERSION} · 数据默认不出本机，除非你主动填写后端契约。
-        </footer>
-      </main>
-      <NavBar active={activeTab} onChange={(id) => setActiveTab(id as keyof typeof tabs)} />
-    </div>
-  );
+  const [snap, setSnap] = useState<GameSnapshot | null>(null); const [tab, setTab] = useState<TabId>('home'); const [backlash, setBacklash] = useState(false); const [scratch, setScratch] = useState(false); const [toasts, setToasts] = useState<Toast[]>([]); const [confetti, setConfetti] = useState(false);
+  const toast = useCallback((t: Omit<Toast, 'id'>) => { const item = { ...t, id: Math.random().toString(36).slice(2) }; setToasts((a) => [...a, item]); window.setTimeout(() => setToasts((a) => a.filter((x) => x.id !== item.id)), 1800); }, []);
+  const persist = useCallback(async (next: GameSnapshot) => { setSnap(next); await gameApi.saveSnapshot(next); }, []);
+  useEffect(() => { let mounted = true; gameApi.loadSnapshot().then(async (loaded) => { if (!mounted) return; let next = normalizeDailyReset(loaded); if ((next.system.lastKnownHp ?? next.profile.hp) > next.profile.hp) { setBacklash(true); window.setTimeout(() => setBacklash(false), 1700); next = { ...next, system: { ...next.system, lastKnownHp: next.profile.hp } }; await gameApi.saveSnapshot(next); } setSnap(next); }); const off = gameApi.subscribe((incoming) => setSnap((cur) => { if (cur && incoming.profile.hp < cur.profile.hp) { setBacklash(true); window.setTimeout(() => setBacklash(false), 1700); } return normalizeDailyReset(incoming); })); return () => { mounted = false; off(); }; }, []);
+  const h = useMemo(() => { if (!snap) return null; return {
+    rename: (name: string) => persist(updateWizardName(snap, name)),
+    addDaily: (title: string, stat: MagicStatKey) => persist(addDailyQuest(snap, title, stat)),
+    create: (text: string) => persist(createRawNote(snap, text)),
+    convert: (id: string, tier: QuestTier, stat: MagicStatKey) => { void persist(convertRawNote(snap, id, tier, stat)); setTab('home'); },
+    complete: (id: string) => { const r = completeQuest(snap, id); void persist(r.snapshot); if (r.reward.exp || r.reward.gold) toast({ ...r.reward, label: '快速完成' }); },
+    addEntry: (i: { label: string; amount: number; type: FinanceType; memo?: string; tags: string[] }) => persist(addFinanceEntry(snap, i)),
+    seal: async () => { const total = getTodayExpense(snap.financeEntries); await gameApi.sendSettlementWebhook(snap.contract, createSettlementPayload(snap)).catch(() => undefined); if (total <= snap.dailyBudget) setScratch(true); else alert(`今日支出 ¥${total.toFixed(1)} 超过安全线，魔法迷雾没有出现。`); },
+    scratchClaim: (bizExp: number, gold: number) => { const next = applyScratchReward(snap, bizExp, gold); void persist(next); toast({ exp: bizExp, gold, label: '封账奖励' }); void gameApi.sendSettlementWebhook(next.contract, createSettlementPayload(next, bizExp)).catch(() => undefined); },
+    buySystem: (id: 'potion' | 'shield') => persist(purchaseSystemItem(snap, id)),
+    addWish: (i: { name: string; cost: number; emoji: string }) => persist(addCustomReward(snap, i)),
+    buyWish: (id: string) => { const before = snap.profile.gold; const next = purchaseCustomReward(snap, id); void persist(next); if (next.profile.gold < before) { setConfetti(true); window.setTimeout(() => setConfetti(false), 2200); } },
+    deleteWish: (id: string) => persist(deleteCustomReward(snap, id)),
+    save: (url: string, token: string) => persist({ ...snap, contract: { ...snap.contract, webhookUrl: url.trim(), token: token.trim() } }),
+    ping: async (url: string, token: string) => { const p = await gameApi.pingWebhook({ ...snap.contract, webhookUrl: url.trim(), token: token.trim() }); void persist({ ...snap, contract: { ...snap.contract, webhookUrl: url.trim(), token: token.trim(), lastPing: p } }); },
+    export: () => { const blob = gameApi.exportBackup(); const href = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = href; a.download = 'magic_backup.json'; a.click(); URL.revokeObjectURL(href); },
+    import: async (f: File) => setSnap(await gameApi.importBackup(f)),
+    clear: async () => { if (confirm('这会清除所有魔法存档并回到 Lv.0，确定？')) setSnap(await gameApi.clearAll()); },
+  }; }, [persist, snap, toast]);
+  if (!snap || !h) return <div className="flex min-h-screen items-center justify-center bg-academy-gradient text-white"><div className="rounded-[2rem] bg-white/15 p-6 text-center shadow-glow backdrop-blur"><div className="text-5xl animate-twinkle">✨</div><p className="mt-3 font-black">正在召唤魔法学院...</p></div></div>;
+  return <div className="min-h-screen overflow-x-hidden bg-academy-gradient font-display text-white"><div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_18%_12%,rgba(255,255,255,.42),transparent_20%),radial-gradient(circle_at_80%_0%,rgba(255,215,106,.22),transparent_28%)]" /><BacklashOverlay visible={backlash} /><Toasts items={toasts} /><Confetti show={confetti} /><main className="relative z-10 mx-auto max-w-3xl space-y-4 px-4 pb-32 pt-[calc(1rem+env(safe-area-inset-top))]">{tab === 'home' && <Adventure s={snap} rename={h.rename} complete={h.complete} addDaily={h.addDaily} />}{tab === 'quests' && <Pipeline s={snap} create={h.create} convert={h.convert} />}{tab === 'finance' && <Alchemy s={snap} add={h.addEntry} seal={h.seal} />}{tab === 'store' && <Store s={snap} buySystem={h.buySystem} addWish={h.addWish} buyWish={h.buyWish} deleteWish={h.deleteWish} />}{tab === 'settings' && <Settings s={snap} save={h.save} ping={h.ping} exp={h.export} imp={h.import} clear={h.clear} />}</main><NavBar active={tab} onChange={(id) => setTab(id as TabId)} />{scratch && <ScratchRewardModal total={getTodayExpense(snap.financeEntries)} budget={snap.dailyBudget} onClose={() => setScratch(false)} onClaim={h.scratchClaim} />}</div>;
 }
-
 export default App;
+
+
+
+

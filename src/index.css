@@ -31,3 +31,16 @@ input {
 ::selection {
   background: rgba(255, 215, 106, 0.35);
 }
+
+@keyframes confettiFall {
+  0% { transform: translateY(-10vh) rotate(0deg); opacity: 1; }
+  100% { transform: translateY(112vh) rotate(720deg); opacity: 0; }
+}
+
+@keyframes rewardPop {
+  0% { opacity: 0; transform: translateY(18px) scale(.92); }
+  18% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-38px) scale(1.04); }
+}
+
+button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
