@@ -1,0 +1,35 @@
+{
+  "name": "魔法自律学院 RPG PWA",
+  "short_name": "魔法学院",
+  "description": "一款以 RPG 打怪升级为核心的自律辅助 PWA，融合待办、记账与习惯养成。",
+  "id": "/",
+  "scope": "/",
+  "start_url": "/?source=pwa",
+  "display": "standalone",
+  "display_override": ["standalone", "window-controls-overlay"],
+  "orientation": "portrait-primary",
+  "background_color": "#173d8f",
+  "theme_color": "#2db7ff",
+  "categories": ["productivity", "games", "lifestyle"],
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icons/magic-gem.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
